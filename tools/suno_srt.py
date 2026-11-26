@@ -50,8 +50,11 @@ def lines_from_words(words):
         if cur is not None:
             cur["text"] += parts[0]
             # punctuation riding on the next line's first word ("!\nHail") doesn't extend the line
-            if re.search(r"\w", parts[0]) and len(parts) == 1:
-                cur["end"] = end
+            if re.search(r"\w", parts[0]):
+                if not any(p.strip() for p in parts[1:]):
+                    cur["end"] = end                      # " alive\n\n": the line's last word
+                else:
+                    cur["end"] = max(cur["end"], (start + end) / 2)  # "la\nI": shared with the next line's first word
         elif parts[0].strip():
             cur = {"text": parts[0], "start": start, "end": end, "stanza": stanza}
         for k, piece in enumerate(parts[1:], 1):
