@@ -25,6 +25,9 @@
     .\Record-ComputerAudio.ps1 -StopSilence 0      # don't stop on silence; record until q is pressed
 
 .EXAMPLE
+    .\Record-ComputerAudio.ps1 -StripStartSilence  # also cut the 0.5 s of silence left at the start
+
+.EXAMPLE
     .\Record-ComputerAudio.ps1 -Tune432            # retune from A=440 Hz to A=432 Hz (Rubber Band)
 
 .EXAMPLE
@@ -48,6 +51,9 @@ param(
     [string] $SilenceThreshold = "-30dB",
     # Keep all the silence before the audio starts instead of trimming it.
     [switch] $KeepLeadingSilence,
+    # After recording, cut the remaining 0.5 s of silence from the start of the
+    # file (lossless: the MP3 is cut, not re-encoded).
+    [switch] $StripStartSilence,
     # Retune the recording from A=440 Hz to A=432 Hz with the Rubber Band pitch
     # shifter (about 32 cents lower), keeping the speed the same.
     [switch] $Tune432,
@@ -110,7 +116,44 @@ if (-not $Device) {
     }
 }
 
+if ($StripStartSilence -and $KeepLeadingSilence) {
+    "-StripStartSilence and -KeepLeadingSilence can't be used together."
+    return
+}
+
 $inv = [Globalization.CultureInfo]::InvariantCulture
+
+# Cuts the silence at the very start of $Path, in place. Finds where it ends
+# with silencedetect, then copies the MP3 from that point without re-encoding,
+# so the cut lands on an MP3 frame boundary (within about 26 ms).
+function Remove-StartSilence([string] $Path) {
+    $log = & ffmpeg -hide_banner -nostats -i $Path -af "silencedetect=noise=${SilenceThreshold}:d=0.05" -f null - 2>&1
+    $start = $null
+    $end = $null
+    foreach ($line in $log) {
+        $l = "$line"
+        if ($null -eq $start -and $l -match 'silence_start:\s*(-?[\d.]+)') {
+            $start = [double]::Parse($Matches[1], $inv)
+        } elseif ($null -ne $start -and $l -match 'silence_end:\s*([\d.]+)') {
+            $end = [double]::Parse($Matches[1], $inv)
+            break
+        }
+    }
+    if ($null -eq $start -or $start -gt 0.05 -or $null -eq $end) {
+        "No silence at the start to strip."
+        return
+    }
+    $dir = Split-Path -Parent (Resolve-Path $Path).Path
+    $tmp = Join-Path $dir ("{0}.strip{1}" -f [IO.Path]::GetFileNameWithoutExtension($Path), [IO.Path]::GetExtension($Path))
+    & ffmpeg -hide_banner -loglevel error -ss $end.ToString('0.000', $inv) -i $Path -map_metadata 0 -c copy -y $tmp
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmp)) {
+        "Stripping the start silence failed; the recording is unchanged."
+        if (Test-Path $tmp) { Remove-Item $tmp }
+        return
+    }
+    Move-Item -Force $tmp $Path
+    "Stripped {0} s of silence from the start." -f $end.ToString('0.000', $inv)
+}
 
 # Pitch change as a frequency ratio and in cents (100 cents = 1 semitone)
 $pitch = [math]::Pow(2, -$DropSemitones / 12)
@@ -155,6 +198,7 @@ else { "Press q to stop." }
 
 if ($StopSilence -le 0) {
     & ffmpeg @ffArgs
+    if ($StripStartSilence -and (Test-Path $OutputFile)) { Remove-StartSilence $OutputFile }
     return
 }
 
@@ -205,5 +249,6 @@ $proc.WaitForExit()
 if ($progress) { Write-Host '' }
 
 if (Test-Path $OutputFile) {
+    if ($StripStartSilence) { Remove-StartSilence $OutputFile }
     "Saved: $OutputFile"
 }
